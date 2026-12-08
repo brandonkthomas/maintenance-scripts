@@ -1,0 +1,775 @@
+#!/bin/bash
+#
+# simclean: report and clean up iOS Simulator disk usage.
+#
+# Read-only by default. `clean` deletes only what it lists, after confirmation.
+# Requires Xcode command line tools (xcrun simctl) and jq (/usr/bin/jq on macOS 15+).
+
+set -u
+set -o pipefail
+
+VERSION="0.2"
+DAYS="${SIMCLEAN_DAYS:-90}"
+VERBOSE=0
+DRY_RUN=0
+ASSUME_YES=0
+
+DEVICES_DIR="$HOME/Library/Developer/CoreSimulator/Devices"
+CLONES_DIR="$HOME/Library/Developer/XCTestDevices"
+LOGS_DIR="$HOME/Library/Logs/CoreSimulator"
+DYLD_DIR="/Library/Developer/CoreSimulator/Caches/dyld"
+XCODE_DIR="$HOME/Library/Developer/Xcode"
+UUID_RE='^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$'
+
+if [ -t 1 ] && [ "${NO_COLOR:-}" = "" ]; then
+  BLUE=$'\033[1;34m'
+  GREEN=$'\033[1;32m'
+  YELLOW=$'\033[1;33m'
+  RED=$'\033[1;31m'
+  BOLD=$'\033[1m'
+  DIM=$'\033[2m'
+  RESET=$'\033[0m'
+else
+  BLUE="" GREEN="" YELLOW="" RED="" BOLD="" DIM="" RESET=""
+fi
+
+usage() {
+  version
+  cat <<'EOF'
+iOS Simulator disk usage report and cleanup
+
+  simclean [report] [-v] [--days N]
+    Read-only. Disk usage, installed runtimes, devices, duplicates,
+    leftovers, and what each clean target would reclaim.
+    -v lists never-booted devices too.
+
+  simclean clean <target>... [--days N] [--dry-run] [--yes]
+    Targets:
+      leftovers   Unavailable devices, stopped XCTest clones, orphaned device
+                  folders and logs, dyld caches for missing runtimes or old
+                  macOS builds (these need sudo)
+      duplicates  Extra devices with the same model and runtime; keeps the
+                  most recently used one
+      devices     Devices not booted in N days, including never-booted ones
+      runtimes    Runtimes that are outdated or unused for N days; never the
+                  runtime the selected Xcode uses
+      device-support
+                  Xcode DeviceSupport folders for physical devices: versions a
+                  paired device has updated past, plus folders for unpaired
+                  devices untouched for N days. Never a version a paired
+                  device still runs
+    Shows the plan and asks before deleting. Booted devices are never touched.
+    --dry-run   Print the plan only
+    --yes       Skip the confirmation
+
+  --days N    Unused threshold in days (default: 90, env SIMCLEAN_DAYS)
+
+Examples:
+  simclean
+  simclean clean leftovers duplicates --dry-run
+  simclean clean runtimes --days 30
+EOF
+}
+
+version() {
+  printf 'simclean v%s\n' "$VERSION"
+}
+
+header() {
+  printf '\n%s=== %s ===%s\n' "$BLUE" "$1" "$RESET"
+}
+
+failure() {
+  printf '%sERROR: %s%s\n' "$RED" "$1" "$RESET" >&2
+}
+
+warning() {
+  printf '%s%s%s\n' "$YELLOW" "$1" "$RESET"
+}
+
+success() {
+  printf '%s%s%s\n' "$GREEN" "$1" "$RESET"
+}
+
+human() {
+  awk -v b="$1" 'BEGIN {
+    if (b >= 1e9) printf "%.1f GB", b / 1e9
+    else if (b >= 1e6) printf "%.0f MB", b / 1e6
+    else if (b >= 1e3) printf "%.0f KB", b / 1e3
+    else printf "%d B", b
+  }'
+}
+
+# Apparent disk usage in bytes; 0 when the path is missing.
+dir_bytes() {
+  if [ -e "$1" ]; then
+    du -sk "$1" 2>/dev/null | awk '{ print $1 * 1024 }'
+  else
+    printf '0\n'
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Data collection
+# ---------------------------------------------------------------------------
+
+# Builds $WORK/model.json: runtimes and devices with derived flags.
+read -r -d '' MODEL_JQ <<'JQ' || true
+def ver: split(".") | map(tonumber? // 0);
+def ts: if . == null then null else (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) end;
+def short: sub("^com\\.apple\\.CoreSimulator\\.SimRuntime\\."; "");
+def rlabel($rid; $names):
+  if $names[$rid] then
+    ($rid | short | sub("^[A-Za-z]+(-[0-9]+)+-?"; "")) as $suffix
+    | $names[$rid] + (if $suffix == "" then "" else " [\($suffix)]" end)
+  else ($rid | short) + " (missing)" end;
+
+$all[0] as $A
+| ($clones[0] // {devices: {}}) as $C
+| (now - ($days * 86400)) as $cutoff
+| ([$A.devicetypes[] | {key: .identifier, value: .name}] | from_entries) as $types
+| ([$A.runtimes[] | {key: .identifier, value: .name}] | from_entries) as $rtnames
+| [$match[0][] | .chosenRuntimeBuild? // empty] as $chosen
+| ($created | split("\n") | map(select(length > 0) | split("\t")
+   | select(.[1] != "0") | {key: .[0], value: (.[1] | tonumber)}) | from_entries) as $birth
+
+| [ ($A.devices | to_entries[] | .key as $rid | .value[] | . + {set: "main", rid: $rid}),
+    ($C.devices | to_entries[] | .key as $rid | .value[] | . + {set: "clones", rid: $rid}) ]
+| map({
+    set, udid, name, rid,
+    typeId: .deviceTypeIdentifier,
+    type: ($types[.deviceTypeIdentifier] // .deviceTypeIdentifier),
+    runtime: rlabel(.rid; $rtnames),
+    state,
+    available: .isAvailable,
+    error: (.availabilityError // ""),
+    size: ((.dataPathSize // 0) + (.logPathSize // 0)),
+    lastUsed: (.lastUsedAt | ts),
+    created: $birth[.udid]
+  })
+| . as $raw
+| ([ $raw[] | select(.set == "main") ]
+   | group_by(.rid + "|" + .typeId)
+   | map(select(length > 1)
+         | sort_by([(if .state == "Booted" then 0 else 1 end), -(.lastUsed // 0), -.size])
+         | .[1:][] | .udid)) as $dupIds
+| [ $raw[] | . + {
+      booted: (.state == "Booted"),
+      duplicate: (.udid as $u | any($dupIds[]; . == $u)),
+      unused: (.set == "main" and .state != "Booted"
+               and ((.lastUsed // .created) as $t | $t == null or $t < $cutoff))
+    } ] as $devs
+
+| [ $rt[0][] | {
+      uuid: .identifier, rid: .runtimeIdentifier, version, build,
+      size: (.sizeBytes // 0), state, deletable: (.deletable == true),
+      lastUsed: (.lastUsedAt | ts), path,
+      installed: $birth[.path]
+    } ]
+| map(. as $r
+      | [ $devs[] | select(.set == "main" and .rid == $r.rid) ] as $d
+      | . + {
+          name: rlabel(.rid; $rtnames),
+          devices: ($d | length),
+          devicesUsed: ($d | map(select(.lastUsed != null)) | length),
+          booted: ($d | any(.booted)),
+          lastUse: ([.lastUsed, $d[].lastUsed] | map(select(. != null)) | max),
+          chosen: (.build as $b | any($chosen[]; . == $b))
+        })
+| . as $rts
+| map(. as $r | . + {
+      outdated: any($rts[]; .rid == $r.rid and .uuid != $r.uuid
+                    and ((.version | ver) > ($r.version | ver)
+                         or ((.version | ver) == ($r.version | ver) and .build > $r.build)))
+    })
+| map(. + {unused: ((.chosen | not) and (.booted | not)
+                    and ((.lastUse // .installed) as $t | $t == null or $t < $cutoff))})
+| map(. + {candidate: ((.outdated or .unused) and .deletable and (.chosen | not) and (.booted | not))})
+| sort_by(.version | ver) | reverse
+| {days: $days, cutoff: $cutoff, runtimes: ., devices: $devs}
+JQ
+
+collect() {
+  local entry
+
+  printf '%sCollecting simulator data...%s\n' "$DIM" "$RESET" >&2
+
+  xcrun simctl list -j > "$WORK/all.json" || { failure "xcrun simctl list failed"; exit 1; }
+  xcrun simctl runtime list -j > "$WORK/runtimes.json" || { failure "xcrun simctl runtime list failed"; exit 1; }
+  xcrun simctl runtime match list -j > "$WORK/match.json" 2>/dev/null || printf '{}\n' > "$WORK/match.json"
+  if [ -d "$CLONES_DIR" ]; then
+    xcrun simctl --set "$CLONES_DIR" list -j devices > "$WORK/clones.json" 2>/dev/null \
+      || printf '{"devices":{}}\n' > "$WORK/clones.json"
+  else
+    printf '{"devices":{}}\n' > "$WORK/clones.json"
+  fi
+
+  # Creation times: fallback "last used" for never-booted devices and never-used runtimes.
+  {
+    for entry in "$DEVICES_DIR"/*/device.plist "$CLONES_DIR"/*/device.plist; do
+      [ -f "$entry" ] || continue
+      printf '%s\t%s\n' "$(basename "$(dirname "$entry")")" "$(stat -f %B "$entry")"
+    done
+    jq -r '.[].path // empty' "$WORK/runtimes.json" | while IFS= read -r entry; do
+      [ -e "$entry" ] && printf '%s\t%s\n' "$entry" "$(stat -f %B "$entry")"
+    done
+  } > "$WORK/created.tsv"
+
+  jq -n \
+    --slurpfile all "$WORK/all.json" \
+    --slurpfile rt "$WORK/runtimes.json" \
+    --slurpfile match "$WORK/match.json" \
+    --slurpfile clones "$WORK/clones.json" \
+    --rawfile created "$WORK/created.tsv" \
+    --argjson days "$DAYS" \
+    "$MODEL_JQ" > "$WORK/model.json" || { failure "Could not build the simulator model"; exit 1; }
+
+  jq -r '.devices[].udid' "$WORK/model.json" | sort -u > "$WORK/udids.txt"
+  jq -r '.runtimes[] | "\(.rid).\(.build)"' "$WORK/model.json" | sort -u > "$WORK/runtime-builds.txt"
+
+  collect_leftovers
+  collect_device_support
+}
+
+read -r -d '' DEVICE_SUPPORT_JQ <<'JQ' || true
+def ver: split(".") | map(tonumber? // 0);
+def newer($a; $b):
+  ($a.version | ver) > ($b.version | ver)
+  or (($a.version | ver) == ($b.version | ver) and $a.build > $b.build);
+
+(now - ($days * 86400)) as $cutoff
+| [ $dc[0].result.devices[]?
+    | select(.hardwareProperties.reality == "physical")
+    | { name: .deviceProperties.name,
+        model: .hardwareProperties.productType,
+        version: (.deviceProperties.osVersionNumber // ""),
+        build: (.deviceProperties.osBuildUpdate // "") } ] as $phys
+| [ $entries | split("\n")[] | select(length > 0) | split("\t")
+    | { platform: (.[0] | sub(" DeviceSupport$"; "")), dir: .[1], path: .[2],
+        size: (.[3] | tonumber), modified: (.[4] | tonumber) }
+    | . + (((.dir | capture("^(?:(?<model>[A-Za-z]+[0-9]+,[0-9]+) )?(?<version>[0-9][0-9.]*)(?: \\((?<build>[^)]+)\\))?"))
+            // {model: null, version: "0", build: ""})
+           | .build //= "") ]
+| . as $all
+| map(. as $e
+    | [ $phys[] | select(.model == $e.model) ] as $owners
+    | [ $owners[] | select(.build == $e.build) | .name ] as $on
+    | [ $owners[] | select(newer(.; $e)) | "\(.name) is on \(.version)" ] as $moved
+    | [ $all[] | select(.platform == $e.platform and .model == $e.model
+                        and .path != $e.path and newer(.; $e)) | .dir ] as $newerDirs
+    | if ($on | length) > 0 then . + {status: "current", reason: "used by \($on | join(", "))"}
+      elif ($moved | length) > 0 then . + {status: "superseded", reason: ($moved | join(", "))}
+      elif ($newerDirs | length) > 0 then . + {status: "superseded", reason: "newer \($newerDirs[0]) exists"}
+      elif .model == null then . + {status: "legacy", reason: "old folder format without a device model"}
+      elif $dcok and ($owners | length) == 0 then . + {status: "unpaired", reason: "no paired \(.model)"}
+      else . + {status: "keep", reason: ""} end
+    | . + {candidate: (.status == "superseded"
+                       or ((.status == "unpaired" or .status == "legacy") and .modified < $cutoff))})
+| sort_by([.platform, (.model // ""), (.version | ver)])
+| {dcok: $dcok, entries: .}
+JQ
+
+# Writes $WORK/device-support.json from the Xcode *DeviceSupport folders and paired devices.
+collect_device_support() {
+  local root entry dcok=true
+
+  for root in "$XCODE_DIR"/*DeviceSupport; do
+    [ -d "$root" ] || continue
+    for entry in "$root"/*/; do
+      [ -d "$entry" ] || continue
+      printf '%s\t%s\t%s\t%s\t%s\n' "$(basename "$root")" "$(basename "$entry")" \
+        "${entry%/}" "$(dir_bytes "$entry")" "$(stat -f %m "$entry")"
+    done
+  done > "$WORK/device-support.tsv"
+
+  if ! xcrun devicectl list devices --json-output "$WORK/devicectl.json" -q > /dev/null 2>&1; then
+    printf '{}\n' > "$WORK/devicectl.json"
+    dcok=false
+  fi
+
+  jq -n \
+    --rawfile entries "$WORK/device-support.tsv" \
+    --slurpfile dc "$WORK/devicectl.json" \
+    --argjson dcok "$dcok" \
+    --argjson days "$DAYS" \
+    "$DEVICE_SUPPORT_JQ" > "$WORK/device-support.json" \
+    || { failure "Could not analyze DeviceSupport folders"; exit 1; }
+}
+
+# Filesystem leftovers simctl does not track.
+# Writes $WORK/leftovers.tsv: action, path, bytes, description.
+collect_leftovers() {
+  local dir base host_build current_build entry name
+
+  : > "$WORK/leftovers.tsv"
+
+  for dir in "$DEVICES_DIR" "$CLONES_DIR"; do
+    [ -d "$dir" ] || continue
+    for entry in "$dir"/*/; do
+      [ -d "$entry" ] || continue
+      base="$(basename "$entry")"
+      printf '%s\n' "$base" | grep -Eq "$UUID_RE" || continue
+      grep -qx "$base" "$WORK/udids.txt" && continue
+      printf 'rmdir\t%s\t%s\t%s\n' "${entry%/}" "$(dir_bytes "$entry")" \
+        "Orphaned device folder $base" >> "$WORK/leftovers.tsv"
+    done
+  done
+
+  if [ -d "$LOGS_DIR" ]; then
+    for entry in "$LOGS_DIR"/*/; do
+      [ -d "$entry" ] || continue
+      base="$(basename "$entry")"
+      printf '%s\n' "$base" | grep -Eq "$UUID_RE" || continue
+      grep -qx "$base" "$WORK/udids.txt" && continue
+      printf 'rmdir\t%s\t%s\t%s\n' "${entry%/}" "$(dir_bytes "$entry")" \
+        "Logs for deleted device $base" >> "$WORK/leftovers.tsv"
+    done
+  fi
+
+  if [ -d "$DYLD_DIR" ]; then
+    current_build="$(sw_vers -buildVersion)"
+    for entry in "$DYLD_DIR"/*/; do
+      [ -d "$entry" ] || continue
+      host_build="$(basename "$entry")"
+      if [ "$host_build" != "$current_build" ]; then
+        printf 'sudo_rmdir\t%s\t%s\t%s\n' "${entry%/}" "$(dir_bytes "$entry")" \
+          "dyld caches built for old macOS build $host_build" >> "$WORK/leftovers.tsv"
+        continue
+      fi
+      for dir in "$entry"*/; do
+        [ -d "$dir" ] || continue
+        name="$(basename "$dir")"
+        [ "$name" = "inc" ] && continue
+        grep -qx "$name" "$WORK/runtime-builds.txt" && continue
+        printf 'sudo_rmdir\t%s\t%s\t%s\n' "${dir%/}" "$(dir_bytes "$dir")" \
+          "dyld cache for missing runtime $name" >> "$WORK/leftovers.tsv"
+      done
+    done
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Plans: action \t target \t bytes \t description
+#   simdel      device UDID in the default set
+#   clonedel    device UDID in the XCTestDevices set
+#   rmdir       folder owned by the user
+#   sudo_rmdir  root-owned folder
+#   rtdel       runtime disk image identifier
+#   dsdel       Xcode DeviceSupport folder
+# ---------------------------------------------------------------------------
+
+plan_leftovers() {
+  jq -r '
+    .devices[]
+    | select(.booted | not)
+    | if .set == "main" and (.available | not) then
+        ["simdel", .udid, .size, "Unavailable device: \(.name) (\(.runtime)) \(.error)"]
+      elif .set == "clones" then
+        ["clonedel", .udid, .size, "Stopped XCTest clone: \(.name)"]
+      else empty end
+    | @tsv' "$WORK/model.json"
+  cat "$WORK/leftovers.tsv"
+}
+
+plan_duplicates() {
+  jq -r '
+    .devices[]
+    | select(.duplicate and (.booted | not))
+    | ["simdel", .udid, .size, "Duplicate: \(.name) (\(.type), \(.runtime))"]
+    | @tsv' "$WORK/model.json"
+}
+
+plan_devices() {
+  jq -r '
+    .devices[]
+    | select(.unused)
+    | ["simdel", .udid, .size,
+       "Unused: \(.name) (\(.runtime)), "
+       + (if .lastUsed != null then "last used \((now - .lastUsed) / 86400 | floor)d ago"
+          elif .created != null then "never booted, created \((now - .created) / 86400 | floor)d ago"
+          else "never booted" end)]
+    | @tsv' "$WORK/model.json"
+}
+
+plan_runtimes() {
+  jq -r '
+    .runtimes[]
+    | select(.candidate)
+    | ["rtdel", .uuid, .size,
+       "Runtime \(.name) (\(.build)): "
+       + ([ (if .outdated then "outdated" else empty end),
+            (if .unused then
+               (if .lastUse != null then "unused \((now - .lastUse) / 86400 | floor)d"
+                elif .installed != null then "never used, installed \((now - .installed) / 86400 | floor)d ago"
+                else "never used" end)
+             else empty end) ] | join(", "))
+       + ", \(.devices) device(s)"]
+    | @tsv' "$WORK/model.json"
+}
+
+plan_device_support() {
+  jq -r '
+    .entries[]
+    | select(.candidate)
+    | ["dsdel", .path, .size, "\(.platform) device support \(.dir): \(.reason)"]
+    | @tsv' "$WORK/device-support.json"
+}
+
+plan_for() {
+  case "$1" in
+    device-support) plan_device_support ;;
+    leftovers) plan_leftovers ;;
+    duplicates) plan_duplicates ;;
+    devices) plan_devices ;;
+    runtimes) plan_runtimes ;;
+  esac
+}
+
+# Prints a plan; many small per-device log folders collapse into one line.
+print_plan() {
+  awk -F '\t' '
+    $4 ~ /^Logs for deleted device / { n++; s += $3; next }
+    { print $3 "\t" $4 (($1 == "sudo_rmdir") ? " (sudo)" : "") }
+    END { if (n) print s "\tLogs for " n " deleted device(s)" }' "$1" |
+  while IFS=$'\t' read -r bytes description; do
+    printf '  %9s  %s\n' "$(human "$bytes")" "$description"
+  done
+}
+
+plan_bytes() {
+  awk -F '\t' '{ s += $3 } END { printf "%d\n", s }' "$1"
+}
+
+plan_count() {
+  awk 'END { print NR }' "$1"
+}
+
+# ---------------------------------------------------------------------------
+# Report
+# ---------------------------------------------------------------------------
+
+report_command() {
+  local runtimes_bytes devices_bytes clones_bytes dyld_bytes logs_bytes total
+  local runtime_count device_count clone_count entry bytes target file count
+
+  collect
+  version
+  printf 'Simulator disk report (unused threshold: %s days)\n' "$DAYS"
+
+  runtimes_bytes="$(jq '[.runtimes[].size] | add // 0' "$WORK/model.json")"
+  runtime_count="$(jq '.runtimes | length' "$WORK/model.json")"
+  devices_bytes="$(jq '[.devices[] | select(.set == "main") | .size] | add // 0' "$WORK/model.json")"
+  device_count="$(jq '[.devices[] | select(.set == "main")] | length' "$WORK/model.json")"
+  clones_bytes="$(jq '[.devices[] | select(.set == "clones") | .size] | add // 0' "$WORK/model.json")"
+  clone_count="$(jq '[.devices[] | select(.set == "clones")] | length' "$WORK/model.json")"
+  dyld_bytes="$(dir_bytes "$DYLD_DIR")"
+  logs_bytes="$(dir_bytes "$LOGS_DIR")"
+  total=$((runtimes_bytes + devices_bytes + clones_bytes + dyld_bytes + logs_bytes))
+
+  header "Disk usage"
+  printf '  %-22s %10s  %s\n' "Runtimes ($runtime_count)" "$(human "$runtimes_bytes")" "/System/Library/AssetsV2 (via simctl)"
+  printf '  %-22s %10s  %s\n' "Devices ($device_count)" "$(human "$devices_bytes")" "~/Library/Developer/CoreSimulator/Devices"
+  printf '  %-22s %10s  %s\n' "XCTest clones ($clone_count)" "$(human "$clones_bytes")" "~/Library/Developer/XCTestDevices"
+  printf '  %-22s %10s  %s\n' "dyld caches" "$(human "$dyld_bytes")" "$DYLD_DIR"
+  printf '  %-22s %10s  %s\n' "Logs" "$(human "$logs_bytes")" "~/Library/Logs/CoreSimulator"
+  printf '  %s%-22s %10s%s\n' "$BOLD" "Total" "$(human "$total")" "$RESET"
+
+  printf '\n  %sRelated, not cleaned by simclean:%s\n' "$DIM" "$RESET"
+  for entry in "$XCODE_DIR/DerivedData"; do
+    [ -d "$entry" ] || continue
+    bytes="$(dir_bytes "$entry")"
+    [ "$bytes" -gt 0 ] || continue
+    printf '  %s%-22s %10s  %s%s\n' "$DIM" "$(basename "$entry")" "$(human "$bytes")" "${entry/#$HOME/~}" "$RESET"
+  done
+
+  header "Runtimes"
+  printf '  %s%-28s %-11s %9s  %-10s %-14s %s%s\n' "$DIM" "NAME" "BUILD" "SIZE" "LAST USED" "DEVICES" "NOTES" "$RESET"
+  jq -r '
+    def ago: if . == null then "never"
+      else ((now - .) / 86400 | floor) as $d
+        | if $d < 1 then "today" else "\($d)d ago" end end;
+    def hs: . as $b
+      | if $b >= 1e9 then (($b / 1e8 | round) as $t | "\($t / 10 | floor).\($t % 10) GB")
+        elif $b >= 1e6 then "\($b / 1e6 | round) MB" else "\($b / 1e3 | round) KB" end;
+    .runtimes[]
+    | [ .name, .build, (.size | hs), (.lastUse | ago),
+        "\(.devices) (\(.devicesUsed) used)",
+        ([ (if .chosen then "xcode-default" else empty end),
+           (if .outdated then "OUTDATED" else empty end),
+           (if .unused then "UNUSED" else empty end),
+           (if .booted then "booted" else empty end),
+           (if .deletable then empty else "not-deletable" end),
+           (if .state != "Ready" then .state else empty end) ] | join(" ")) ]
+    | @tsv' "$WORK/model.json" |
+  while IFS=$'\t' read -r name build size last devices notes; do
+    printf '  %-28s %-11s %9s  %-10s %-14s %s\n' "$name" "$build" "$size" "$last" "$devices" "$(color_notes "$notes")"
+  done
+
+  header "Devices"
+  printf '  %s%-30s %-26s %9s  %-10s %s%s\n' "$DIM" "NAME" "RUNTIME" "SIZE" "LAST USED" "NOTES" "$RESET"
+  jq -r --argjson verbose "$VERBOSE" '
+    def ago: if . == null then "never"
+      else ((now - .) / 86400 | floor) as $d
+        | if $d < 1 then "today" else "\($d)d ago" end end;
+    def hs: . as $b
+      | if $b >= 1e9 then (($b / 1e8 | round) as $t | "\($t / 10 | floor).\($t % 10) GB")
+        elif $b >= 1e6 then "\($b / 1e6 | round) MB" else "\($b / 1e3 | round) KB" end;
+    .devices
+    | sort_by(-.size)[]
+    | select($verbose == 1 or .lastUsed != null or .duplicate or (.available | not) or .set == "clones")
+    | [ .name, .runtime, (.size | hs), (.lastUsed | ago),
+        ([ (if .booted then "booted" else empty end),
+           (if .set == "clones" then "xctest-clone" else empty end),
+           (if .available then empty else "UNAVAILABLE" end),
+           (if .duplicate then "DUPLICATE" else empty end),
+           (if .unused then "UNUSED" else empty end) ] | join(" ")) ]
+    | @tsv' "$WORK/model.json" |
+  while IFS=$'\t' read -r name runtime size last notes; do
+    printf '  %-30s %-26s %9s  %-10s %s\n' "$name" "$runtime" "$size" "$last" "$(color_notes "$notes")"
+  done
+  if [ "$VERBOSE" -eq 0 ]; then
+    jq -r '
+      [.devices[] | select(.lastUsed == null and (.duplicate | not) and .available and .set == "main")]
+      | select(length > 0)
+      | "\(length)\t\([.[].size] | add)"' "$WORK/model.json" |
+    while IFS=$'\t' read -r count bytes; do
+      printf '  %s+ %s never-booted devices (%s); -v to list%s\n' "$DIM" "$count" "$(human "$bytes")" "$RESET"
+    done
+  fi
+
+  header "Device support (physical devices)"
+  if jq -e '.entries | length == 0' "$WORK/device-support.json" > /dev/null; then
+    printf '  None\n'
+  else
+    printf '  %s%-36s %9s  %-10s %s%s\n' "$DIM" "FOLDER" "SIZE" "MODIFIED" "STATUS" "$RESET"
+    jq -r '
+      def ago: ((now - .) / 86400 | floor) as $d | if $d < 1 then "today" else "\($d)d ago" end;
+      def hs: . as $b
+        | if $b >= 1e9 then (($b / 1e8 | round) as $t | "\($t / 10 | floor).\($t % 10) GB")
+          elif $b >= 1e6 then "\($b / 1e6 | round) MB" else "\($b / 1e3 | round) KB" end;
+      .entries[]
+      | [ (if .platform == "iOS" then .dir else "\(.platform) \(.dir)" end),
+          (.size | hs), (.modified | ago),
+          (if .candidate then "DELETE" else "keep" end) + " \(.status)"
+          + (if .reason == "" then "" else ": \(.reason)" end) ]
+      | @tsv' "$WORK/device-support.json" |
+    while IFS=$'\t' read -r name size modified status; do
+      case "$status" in
+        DELETE*) status="${YELLOW}${status#DELETE }${RESET}" ;;
+        keep*) status="${status#keep }" ;;
+      esac
+      printf '  %-36s %9s  %-10s %s\n' "$name" "$size" "$modified" "$status"
+    done
+    if jq -e '.dcok | not' "$WORK/device-support.json" > /dev/null; then
+      warning "  devicectl failed; paired-device checks were skipped"
+    fi
+  fi
+
+  header "Leftovers"
+  plan_leftovers > "$WORK/plan-leftovers.tsv"
+  if [ -s "$WORK/plan-leftovers.tsv" ]; then
+    print_plan "$WORK/plan-leftovers.tsv"
+  else
+    success "  None"
+  fi
+
+  header "Reclaimable"
+  for target in leftovers duplicates devices runtimes device-support; do
+    file="$WORK/plan-$target.tsv"
+    plan_for "$target" > "$file"
+    count="$(plan_count "$file")"
+    bytes="$(plan_bytes "$file")"
+    if [ "$count" -eq 0 ]; then
+      printf '  %-34s %s%10s  nothing to do%s\n' "simclean clean $target" "$DIM" "-" "$RESET"
+    else
+      printf '  %-34s %10s  %s item(s)\n' "simclean clean $target" "$(human "$bytes")" "$count"
+    fi
+  done
+  printf '  %sAdd --dry-run to see the exact list.%s\n' "$DIM" "$RESET"
+}
+
+color_notes() {
+  local notes="$1"
+  notes="${notes//UNAVAILABLE/${RED}unavailable${RESET}}"
+  notes="${notes//DUPLICATE/${YELLOW}duplicate${RESET}}"
+  notes="${notes//OUTDATED/${YELLOW}outdated${RESET}}"
+  notes="${notes//UNUSED/${YELLOW}unused${RESET}}"
+  notes="${notes//xcode-default/${GREEN}xcode-default${RESET}}"
+  printf '%s' "$notes"
+}
+
+# ---------------------------------------------------------------------------
+# Clean
+# ---------------------------------------------------------------------------
+
+clean_command() {
+  local targets=() target plan answer action item bytes description
+  local sim_ids=() clone_ids=() status=0
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      leftovers|duplicates|devices|runtimes|device-support) targets+=("$1") ;;
+      --days)
+        [ "$#" -ge 2 ] || { failure "--days requires a value"; exit 2; }
+        DAYS="$2"
+        shift
+        ;;
+      --dry-run|-n) DRY_RUN=1 ;;
+      --yes|-y) ASSUME_YES=1 ;;
+      -h|--help) usage; exit 0 ;;
+      *) failure "Unknown clean target or option: $1"; usage; exit 2 ;;
+    esac
+    shift
+  done
+
+  validate_days
+  if [ "${#targets[@]}" -eq 0 ]; then
+    failure "clean requires at least one target: leftovers, duplicates, devices, runtimes, device-support"
+    exit 2
+  fi
+
+  collect
+  plan="$WORK/plan.tsv"
+  for target in "${targets[@]}"; do
+    plan_for "$target"
+  done | awk -F '\t' '!seen[$1 FS $2]++' > "$plan"
+
+  version
+  if [ ! -s "$plan" ]; then
+    success "Nothing to clean for: ${targets[*]} (threshold: $DAYS days)"
+    return 0
+  fi
+
+  printf 'Plan for: %s (threshold: %s days)\n\n' "${targets[*]}" "$DAYS"
+  print_plan "$plan"
+  printf '\n  %s%s item(s), about %s%s\n' "$BOLD" "$(plan_count "$plan")" "$(human "$(plan_bytes "$plan")")" "$RESET"
+
+  if awk -F '\t' '$1 == "rtdel" { found = 1 } END { exit !found }' "$plan"; then
+    warning "  Deleted runtimes must be re-downloaded from Xcode > Settings > Components."
+    warning "  Devices on them become unavailable; run 'simclean clean leftovers' afterwards."
+  fi
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf '\nDry run; nothing was deleted.\n'
+    return 0
+  fi
+
+  if [ "$ASSUME_YES" -eq 0 ]; then
+    printf '\nDelete these items? [y/N] '
+    read -r answer
+    case "$answer" in
+      y|Y|yes|YES|Yes) ;;
+      *) printf 'Cancelled; nothing was deleted.\n'; return 0 ;;
+    esac
+  fi
+
+  while IFS=$'\t' read -r action item bytes description; do
+    case "$action" in
+      simdel) sim_ids+=("$item") ;;
+      clonedel) clone_ids+=("$item") ;;
+    esac
+  done < "$plan"
+
+  if [ "${#sim_ids[@]}" -gt 0 ]; then
+    printf 'Deleting %d device(s)...\n' "${#sim_ids[@]}"
+    xcrun simctl delete "${sim_ids[@]}" || status=1
+  fi
+  if [ "${#clone_ids[@]}" -gt 0 ]; then
+    printf 'Deleting %d XCTest clone(s)...\n' "${#clone_ids[@]}"
+    xcrun simctl --set "$CLONES_DIR" delete "${clone_ids[@]}" || status=1
+  fi
+
+  while IFS=$'\t' read -r action item bytes description; do
+    case "$action" in
+      rmdir)
+        safe_path "$item" "$DEVICES_DIR" "$CLONES_DIR" "$LOGS_DIR" || { status=1; continue; }
+        printf 'Removing %s\n' "$item"
+        rm -rf "$item" || status=1
+        ;;
+      sudo_rmdir)
+        safe_path "$item" "$DYLD_DIR" || { status=1; continue; }
+        printf 'Removing %s (sudo)\n' "$item"
+        sudo rm -rf "$item" || status=1
+        ;;
+      rtdel)
+        printf 'Deleting runtime %s...\n' "$description"
+        xcrun simctl runtime delete "$item" || status=1
+        ;;
+      dsdel)
+        safe_path "$item" "$XCODE_DIR"/*DeviceSupport || { status=1; continue; }
+        printf 'Removing %s\n' "$item"
+        rm -rf "$item" || status=1
+        ;;
+    esac
+  done < "$plan"
+
+  if [ "$status" -eq 0 ]; then
+    success "Done."
+  else
+    failure "Some items could not be deleted; see the messages above."
+  fi
+  return "$status"
+}
+
+# Refuses any path that is not a direct child of one of the allowed roots.
+safe_path() {
+  local path="$1" root
+  shift
+  for root in "$@"; do
+    case "$path" in
+      "$root"/*)
+        case "${path#"$root"/}" in
+          ''|*..*) ;;
+          *) return 0 ;;
+        esac
+        ;;
+    esac
+  done
+  failure "Refusing to delete unexpected path: $path"
+  return 1
+}
+
+validate_days() {
+  case "$DAYS" in
+    ''|*[!0-9]*) failure "--days must be a whole number"; exit 2 ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+command -v xcrun > /dev/null 2>&1 || { failure "xcrun not found; install the Xcode command line tools"; exit 1; }
+command -v jq > /dev/null 2>&1 || { failure "jq not found"; exit 1; }
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/simclean.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+
+command_name="report"
+case "${1:-}" in
+  report|clean) command_name="$1"; shift ;;
+  -h|--help|help) usage; exit 0 ;;
+  --version) version; exit 0 ;;
+esac
+
+if [ "$command_name" = "clean" ]; then
+  clean_command "$@"
+  exit $?
+fi
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -v|--verbose) VERBOSE=1 ;;
+    --days)
+      [ "$#" -ge 2 ] || { failure "--days requires a value"; exit 2; }
+      DAYS="$2"
+      shift
+      ;;
+    -h|--help) usage; exit 0 ;;
+    *) failure "Unknown option: $1"; usage; exit 2 ;;
+  esac
+  shift
+done
+
+validate_days
+report_command
